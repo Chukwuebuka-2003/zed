@@ -1,23 +1,19 @@
 use crate::{
     AnyElement, AnyImageCache, App, Asset, AssetLogger, Bounds, DefiniteLength, Element, ElementId,
     Entity, GlobalElementId, Hitbox, Image, ImageCache, InspectorElementId, InteractiveElement,
-    Interactivity, IntoElement, LayoutId, Length, ObjectFit, Pixels, RenderImage, Resource,
-    SharedString, SharedUri, StyleRefinement, Styled, Task, Window, decode_static_image,
-    decode_static_image_from_decoder, px,
+    Interactivity, LayoutId, Length, ObjectFit, Pixels, RenderImage, Resource, SharedString,
+    SharedUri, StyleRefinement, Styled, Task, Window, decode_gif_image, decode_static_image,
+    decode_webp_image, px,
 };
 use anyhow::Result;
 
 use futures::Future;
 use gpui_util::ResultExt;
-use image::{
-    AnimationDecoder, ImageError, ImageFormat, Rgba,
-    codecs::{gif::GifDecoder, webp::WebPDecoder},
-};
+use image::{ImageError, ImageFormat};
 use scheduler::Instant;
-use smallvec::SmallVec;
 use std::{
     fs,
-    io::{self, Cursor},
+    io::{self},
     ops::{Deref, DerefMut},
     path::{Path, PathBuf},
     str::FromStr,
@@ -249,9 +245,15 @@ impl DerefMut for Stateful<Img> {
     }
 }
 
+/// How many animation frames to keep in the sprite atlas at once. Animated
+/// images upload one atlas tile per frame; without a bound, a long GIF retains
+/// every frame it has played and keeps allocating new atlas textures.
+const ANIMATION_FRAME_CACHE: usize = 8;
+
 /// The image state between frames
 struct ImgState {
     frame_index: usize,
+    previous_frame_index: usize,
     last_frame_time: Option<Instant>,
     started_loading: Option<(Instant, Task<()>)>,
 }
@@ -290,6 +292,7 @@ impl Element for Img {
             let mut state = state.map(|state| {
                 state.unwrap_or(ImgState {
                     frame_index: 0,
+                    previous_frame_index: 0,
                     last_frame_time: None,
                     started_loading: None,
                 })
@@ -341,12 +344,29 @@ impl Element for Img {
                                 } else {
                                     state.last_frame_time = None;
                                 }
+                                // Keep only a small window of frames in the
+                                // atlas. Removing a tile is safe even if
+                                // another view is painting the same image:
+                                // paint_image re-uploads it on demand.
+                                if state.previous_frame_index != state.frame_index
+                                    && frame_count > ANIMATION_FRAME_CACHE
+                                {
+                                    let evicted = (state.frame_index + frame_count
+                                        - ANIMATION_FRAME_CACHE)
+                                        % frame_count;
+                                    window.drop_image_frame(data.id, evicted);
+                                }
+                                state.previous_frame_index = state.frame_index;
+
                                 state.started_loading = None;
                                 frame_index = state.frame_index;
                             }
 
                             let image_size = data.render_size(frame_index);
-                            style.aspect_ratio = Some(image_size.width / image_size.height);
+
+                            if style.aspect_ratio.is_none() {
+                                style.aspect_ratio = Some(image_size.width / image_size.height);
+                            }
 
                             if let Length::Auto = style.size.width {
                                 style.size.width = match style.size.height {
@@ -519,14 +539,6 @@ impl InteractiveElement for Img {
     }
 }
 
-impl IntoElement for Img {
-    type Element = Self;
-
-    fn into_element(self) -> Self::Element {
-        self
-    }
-}
-
 impl StatefulInteractiveElement for Img {}
 
 impl ImageSource {
@@ -578,6 +590,17 @@ impl ImageSource {
             }
             ImageSource::Custom(_) | ImageSource::Render(_) => {}
             ImageSource::Image(data) => cx.remove_asset::<AssetLogger<ImageDecoder>>(data),
+        }
+    }
+
+    /// Check whether this image source is present in the asset system (loading
+    /// or loaded), without fetching it.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn is_asset_cached(&self, cx: &App) -> bool {
+        match self {
+            ImageSource::Resource(resource) => cx.has_asset::<ImgResourceLoader>(resource),
+            ImageSource::Custom(_) | ImageSource::Render(_) => false,
+            ImageSource::Image(data) => cx.has_asset::<AssetLogger<ImageDecoder>>(data),
         }
     }
 }
@@ -654,70 +677,8 @@ impl Asset for ImageAssetLoader {
 
             if let Ok(format) = image::guess_format(&bytes) {
                 let data = match format {
-                    ImageFormat::Gif => {
-                        let decoder = GifDecoder::new(Cursor::new(&bytes))?;
-                        let mut frames = SmallVec::new();
-
-                        for frame in decoder.into_frames() {
-                            match frame {
-                                Ok(mut frame) => {
-                                    // Convert from RGBA to BGRA.
-                                    for pixel in frame.buffer_mut().chunks_exact_mut(4) {
-                                        pixel.swap(0, 2);
-                                    }
-                                    frames.push(frame);
-                                }
-                                Err(err) => {
-                                    log::debug!(
-                                        "Skipping GIF frame in {source:?} due to decode error: {err}"
-                                    );
-                                }
-                            }
-                        }
-
-                        if frames.is_empty() {
-                            return Err(ImageCacheError::Other(Arc::new(anyhow::anyhow!(
-                                "GIF could not be decoded: all frames failed ({source:?})"
-                            ))));
-                        }
-
-                        frames
-                    }
-                    ImageFormat::WebP => {
-                        let mut decoder = WebPDecoder::new(Cursor::new(&bytes))?;
-
-                        if decoder.has_animation() {
-                            let _ = decoder.set_background_color(Rgba([0, 0, 0, 0]));
-                            let mut frames = SmallVec::new();
-
-                            for frame in decoder.into_frames() {
-                                match frame {
-                                    Ok(mut frame) => {
-                                        // Convert from RGBA to BGRA.
-                                        for pixel in frame.buffer_mut().chunks_exact_mut(4) {
-                                            pixel.swap(0, 2);
-                                        }
-                                        frames.push(frame);
-                                    }
-                                    Err(err) => {
-                                        log::debug!(
-                                            "Skipping WebP frame in {source:?} due to decode error: {err}"
-                                        );
-                                    }
-                                }
-                            }
-
-                            if frames.is_empty() {
-                                return Err(ImageCacheError::Other(Arc::new(anyhow::anyhow!(
-                                    "WebP could not be decoded: all frames failed ({source:?})"
-                                ))));
-                            }
-
-                            frames
-                        } else {
-                            decode_static_image_from_decoder(decoder)?
-                        }
-                    }
+                    ImageFormat::Gif => decode_gif_image(&bytes)?,
+                    ImageFormat::WebP => decode_webp_image(&bytes)?,
                     _ => decode_static_image(&bytes, format)?,
                 };
 
@@ -788,8 +749,12 @@ impl From<image::ImageError> for ImageCacheError {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{ParentElement as _, TestAppContext, canvas, div, point, px, size};
+    use crate::{
+        IntoElement, ParentElement as _, TestAppContext, VisualTestContext, canvas, div, point, px,
+        size,
+    };
     use image::{Frame, ImageBuffer, Rgba};
+    use smallvec::SmallVec;
 
     const TEST_IMG_ID: &str = "test-img";
 
@@ -885,6 +850,44 @@ mod tests {
     }
 
     #[gpui::test]
+    fn explicit_aspect_ratio_is_not_overridden_by_intrinsic_ratio(cx: &mut TestAppContext) {
+        let window = cx.add_empty_window();
+
+        // A portrait image in a square container
+        window.draw(point(px(0.), px(0.)), size(px(100.), px(100.)), |_, _| {
+            div()
+                .size(px(100.))
+                .overflow_hidden()
+                .child(
+                    img(ImageSource::Render(test_image_with_size(100, 200)))
+                        .size_full()
+                        .aspect_square()
+                        .object_fit(ObjectFit::Contain),
+                )
+                .into_any_element()
+        });
+
+        let (rendered_bounds, scale_factor) = window.update(|window, _| {
+            let sprite = window
+                .rendered_frame
+                .scene
+                .polychrome_sprites
+                .last()
+                .expect("contained image should paint a sprite");
+            (sprite.bounds, window.scale_factor())
+        });
+
+        // The element stays 100x100, so the image is letterboxed horizontally
+        assert_eq!(
+            rendered_bounds,
+            Bounds {
+                origin: point(px(25.).scale(scale_factor), px(0.).scale(scale_factor)),
+                size: size(px(50.).scale(scale_factor), px(100.).scale(scale_factor)),
+            }
+        );
+    }
+
+    #[gpui::test]
     fn image_object_fit_cover_clamps_corner_radii_to_visible_bounds(cx: &mut TestAppContext) {
         let window = cx.add_empty_window();
         window.draw(point(px(0.), px(0.)), size(px(100.), px(100.)), |_, _| {
@@ -907,6 +910,77 @@ mod tests {
             )
         });
         assert_eq!(corner_radius, Some(expected_corner_radius));
+    }
+
+    #[gpui::test]
+    fn animated_image_evicts_old_frame_atlas_entries(cx: &mut TestAppContext) {
+        let window = cx.add_empty_window();
+        let image = test_image(64);
+
+        let draw = |window: &mut VisualTestContext, image: &Arc<RenderImage>| {
+            window.draw(point(px(0.), px(0.)), size(px(100.), px(100.)), |_, _| {
+                img(ImageSource::Render(image.clone()))
+                    .id(TEST_IMG_ID)
+                    .into_any_element()
+            });
+        };
+
+        draw(window, &image);
+        assert!(
+            window.update(|window, _| window.has_image_frame_atlas_entry(&image, 0)),
+            "the first frame should be uploaded"
+        );
+
+        // Jump the animation forward past the cache window. The seed runs
+        // during paint, so the next draw sees the new frame index.
+        window.draw(point(px(0.), px(0.)), size(px(100.), px(100.)), |_, _| {
+            div()
+                .child(img(ImageSource::Render(image.clone())).id(TEST_IMG_ID))
+                .child(seed_frame_index(ANIMATION_FRAME_CACHE))
+                .into_any_element()
+        });
+        draw(window, &image);
+
+        window.update(|window, _| {
+            assert!(
+                !window.has_image_frame_atlas_entry(&image, 0),
+                "a frame that finished playing long ago must be evicted"
+            );
+            assert!(
+                window.has_image_frame_atlas_entry(&image, ANIMATION_FRAME_CACHE),
+                "the newly displayed frame should be cached"
+            );
+        });
+    }
+
+    #[gpui::test]
+    fn short_animation_keeps_all_frame_atlas_entries(cx: &mut TestAppContext) {
+        let window = cx.add_empty_window();
+        let image = test_image(4);
+
+        window.draw(point(px(0.), px(0.)), size(px(100.), px(100.)), |_, _| {
+            img(ImageSource::Render(image.clone()))
+                .id(TEST_IMG_ID)
+                .into_any_element()
+        });
+        window.draw(point(px(0.), px(0.)), size(px(100.), px(100.)), |_, _| {
+            div()
+                .child(img(ImageSource::Render(image.clone())).id(TEST_IMG_ID))
+                .child(seed_frame_index(2))
+                .into_any_element()
+        });
+        window.draw(point(px(0.), px(0.)), size(px(100.), px(100.)), |_, _| {
+            img(ImageSource::Render(image.clone()))
+                .id(TEST_IMG_ID)
+                .into_any_element()
+        });
+
+        window.update(|window, _| {
+            assert!(
+                window.has_image_frame_atlas_entry(&image, 0),
+                "an animation smaller than the cache window must not evict frames"
+            );
+        });
     }
 
     #[gpui::test]
