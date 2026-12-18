@@ -90,11 +90,15 @@ pub fn into_open_ai(
 
     let mut messages = Vec::new();
     let mut current_reasoning: Option<String> = None;
+    let mut pending_tool_images = Vec::new();
     for message in request.messages {
         let reasoning_details = interleaved_reasoning
             .then(|| message.reasoning_details.clone())
             .flatten();
         for content in message.content {
+            if !matches!(content, MessageContent::ToolResult(_)) {
+                flush_tool_result_images(&mut pending_tool_images, &mut messages);
+            }
             match content {
                 MessageContent::Thinking { text, .. } if interleaved_reasoning => {
                     current_reasoning.get_or_insert_default().push_str(&text);
@@ -183,30 +187,42 @@ pub fn into_open_ai(
                     }
                 }
                 MessageContent::ToolResult(tool_result) => {
-                    let content: Vec<MessagePart> = tool_result
-                        .content
-                        .iter()
-                        .map(|part| match part {
-                            LanguageModelToolResultContent::Text(text) => MessagePart::Text {
-                                text: text.to_string(),
-                            },
-                            LanguageModelToolResultContent::Image(image) => MessagePart::Image {
-                                image_url: ImageUrl {
-                                    url: image.to_base64_url(),
-                                    detail: None,
-                                },
-                            },
-                        })
-                        .collect();
+                    let mut text_parts = Vec::new();
+                    for part in &tool_result.content {
+                        match part {
+                            LanguageModelToolResultContent::Text(text) => {
+                                text_parts.push(MessagePart::Text {
+                                    text: text.to_string(),
+                                })
+                            }
+                            LanguageModelToolResultContent::Image(image) => {
+                                pending_tool_images.push(MessagePart::Image {
+                                    image_url: ImageUrl {
+                                        url: image.to_base64_url(),
+                                        detail: None,
+                                    },
+                                });
+                            }
+                        }
+                    }
+
+                    if text_parts.is_empty() {
+                        // Chat Completions requires text in tool messages, so
+                        // leave a marker for image-only tool results.
+                        text_parts.push(MessagePart::Text {
+                            text: "[image returned in the following message]".to_string(),
+                        });
+                    }
 
                     messages.push(crate::RequestMessage::Tool {
-                        content: content.into(),
+                        content: text_parts.into(),
                         tool_call_id: tool_result.tool_use_id.to_string(),
                     });
                 }
             }
         }
     }
+    flush_tool_result_images(&mut pending_tool_images, &mut messages);
 
     Ok(crate::Request {
         model: model_id.into(),
@@ -839,6 +855,25 @@ fn flush_response_parts(
 
     input_items.push(item);
     parts.clear();
+}
+
+/// OpenAI Chat Completions only accepts text in `tool` messages, so images
+/// returned by a tool are sent in a following user message instead.
+fn flush_tool_result_images(
+    images: &mut Vec<MessagePart>,
+    messages: &mut Vec<crate::RequestMessage>,
+) {
+    if images.is_empty() {
+        return;
+    }
+    let mut parts = Vec::with_capacity(images.len() + 1);
+    parts.push(MessagePart::Text {
+        text: "Images returned by the tool call above:".to_string(),
+    });
+    parts.append(images);
+    messages.push(crate::RequestMessage::User {
+        content: crate::MessageContent::Multipart(parts),
+    });
 }
 
 fn add_message_content_part(
@@ -4749,6 +4784,132 @@ mod tests {
                 {"role": "tool", "content": "result", "tool_call_id": "call-1"}
             ])
         );
+    }
+
+    #[test]
+    fn into_open_ai_moves_tool_result_images_to_user_message() {
+        let image = LanguageModelImage {
+            source: SharedString::from("aGVsbG8="),
+        };
+        let expected_image_url = image.to_base64_url();
+        let tool_use_id = LanguageModelToolUseId::from("call-1");
+        let tool_use = LanguageModelToolUse {
+            id: tool_use_id.clone(),
+            name: Arc::from("read_file"),
+            raw_input: "{\"path\":\"shot.png\"}".into(),
+            input: LanguageModelToolUseInput::Json(json!({"path": "shot.png"})),
+            is_input_complete: true,
+            thought_signature: None,
+        };
+        let text_and_image_result = LanguageModelToolResult {
+            tool_use_id: tool_use_id.clone(),
+            tool_name: Arc::from("read_file"),
+            is_error: false,
+            content: vec![
+                LanguageModelToolResultContent::Text(Arc::from("Read shot.png")),
+                LanguageModelToolResultContent::Image(image.clone()),
+            ],
+            output: None,
+            loaded_tools: Vec::new(),
+        };
+        let image_only_result = LanguageModelToolResult {
+            tool_use_id: LanguageModelToolUseId::from("call-2"),
+            tool_name: Arc::from("read_file"),
+            is_error: false,
+            content: vec![LanguageModelToolResultContent::Image(image)],
+            output: None,
+            loaded_tools: Vec::new(),
+        };
+        let request = LanguageModelRequest {
+            thread_id: None,
+            prompt_cache_key: None,
+            prompt_id: None,
+            intent: None,
+            messages: vec![
+                LanguageModelRequestMessage {
+                    role: Role::User,
+                    content: vec![MessageContent::Text("Read shot.png".into())],
+                    cache: false,
+                    reasoning_details: None,
+                },
+                LanguageModelRequestMessage {
+                    role: Role::Assistant,
+                    content: vec![MessageContent::ToolUse(tool_use)],
+                    cache: false,
+                    reasoning_details: None,
+                },
+                LanguageModelRequestMessage {
+                    role: Role::Assistant,
+                    content: vec![
+                        MessageContent::ToolResult(text_and_image_result),
+                        MessageContent::ToolResult(image_only_result),
+                    ],
+                    cache: false,
+                    reasoning_details: None,
+                },
+            ],
+            tools: vec![],
+            tool_choice: None,
+            stop: vec![],
+            temperature: None,
+            thinking_allowed: true,
+            thinking_effort: None,
+            speed: None,
+            compact_at_tokens: None,
+            max_output_tokens: None,
+        };
+
+        let result = into_open_ai(
+            request,
+            "model",
+            false,
+            false,
+            None,
+            ChatCompletionMaxTokensParameter::MaxCompletionTokens,
+            None,
+            false,
+        )
+        .unwrap();
+
+        let messages = serde_json::to_value(&result).unwrap()["messages"].clone();
+        assert_eq!(
+            messages,
+            json!([
+                {"role": "user", "content": "Read shot.png"},
+                {
+                    "role": "assistant",
+                    "content": null,
+                    "tool_calls": [{
+                        "id": "call-1",
+                        "type": "function",
+                        "function": {"name": "read_file", "arguments": "{\"path\":\"shot.png\"}"}
+                    }]
+                },
+                {"role": "tool", "content": "Read shot.png", "tool_call_id": "call-1"},
+                {
+                    "role": "tool",
+                    "content": "[image returned in the following message]",
+                    "tool_call_id": "call-2"
+                },
+                {
+                    "role": "user",
+                    "content": [
+                        {"type": "text", "text": "Images returned by the tool call above:"},
+                        {"type": "image_url", "image_url": {"url": expected_image_url}},
+                        {"type": "image_url", "image_url": {"url": expected_image_url}}
+                    ]
+                }
+            ])
+        );
+
+        for message in messages.as_array().unwrap() {
+            if message["role"] == json!("tool") {
+                assert!(
+                    message["content"].is_string(),
+                    "tool message content must be text-only: {message}"
+                );
+            }
+        }
     }
 
     #[test]
